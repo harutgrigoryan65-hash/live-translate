@@ -1,6 +1,6 @@
-# Gem Translate
+# Live Translate
 
-Realtime EN -> target-language translator with an interview assistant, custom answer prompt, and local RAG knowledge base.
+Realtime EN -> target-language speech translator with an answer assistant for meetings and calls, a custom answer prompt, and a local RAG knowledge base.
 
 ## Platform Support
 
@@ -71,7 +71,7 @@ On macOS, the first window/app capture may require `Screen & System Audio Record
 
 In `Settings` choose `Transcript mode`:
 
-- `interview`: groups streaming chunks into turns, marks rows `Live`/`Final`, then runs Answer/RAG after the final turn.
+- `interview`: groups streaming chunks into conversation turns, marks rows `Live`/`Final`, then runs Answer/RAG after the final turn.
 - `fast`: immediate stream mode, close to the original fast display.
 
 ## Answer Assistant
@@ -81,7 +81,7 @@ Enable `Answer` to generate answers for detected questions.
 The `Prompt` button opens a custom answer prompt editor. This prompt works with or without RAG, so you can set style and behavior for simple answers:
 
 ```text
-Answer briefly, from first person, as a candidate in an interview.
+Answer briefly, from first person, using the knowledge base.
 Use practical examples when possible. Do not invent personal facts.
 ```
 
@@ -126,4 +126,4 @@ Safe examples are included:
 
 ## Notes
 
-This is an alpha/prototype. Review privacy and API-key handling before using it in real interviews.
+This is an alpha/prototype. Review privacy and API-key handling before using it in real calls.
