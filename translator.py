@@ -1,11 +1,48 @@
 import asyncio
+import io
+import itertools
 import json
+import mimetypes
 import os
 import platform
 import struct
 import subprocess
+import sys
 import threading
+import tempfile
+import shutil
 from typing import Callable
+
+try:
+    from mutagen import File as _MutagenFile
+except ImportError:
+    _MutagenFile = None
+
+import locale
+
+os.environ["PYTHONIOENCODING"] = "utf-8"
+os.environ["PYTHONUTF8"] = "1"
+os.environ["LC_ALL"] = "en_US.UTF-8"
+os.environ["LANG"] = "en_US.UTF-8"
+
+try:
+    locale.setlocale(locale.LC_ALL, "en_US.UTF-8")
+except Exception:
+    try:
+        locale.setlocale(locale.LC_ALL, "")
+    except Exception:
+        pass
+
+if sys.stdout and hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+if sys.stderr and hasattr(sys.stderr, "reconfigure"):
+    try:
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 from google import genai
 from google.genai import types
@@ -169,6 +206,67 @@ def _call(callback, *args):
         callback(*args)
 
 
+def get_audio_duration_seconds(file_path: str) -> float | None:
+    if _MutagenFile is None:
+        return None
+    try:
+        audio = _MutagenFile(file_path)
+    except Exception:
+        return None
+    if audio is None or audio.info is None:
+        return None
+    return getattr(audio.info, "length", None)
+
+
+def format_duration(seconds: float | None) -> str:
+    if not seconds or seconds <= 0:
+        return "--:--"
+    total = int(round(seconds))
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+class _UploadProgressReader(io.IOBase):
+    """Wraps a file so reads (as consumed by the Gemini resumable upload) report progress."""
+
+    def __init__(self, path: str, on_progress: Callable[[int], None] | None = None):
+        self._fh = open(path, "rb")
+        self._size = os.fstat(self._fh.fileno()).st_size
+        self._on_progress = on_progress
+        self._read_bytes = 0
+        self.mode = "rb"
+
+    def read(self, size=-1):
+        chunk = self._fh.read(size)
+        if chunk:
+            self._read_bytes += len(chunk)
+            if self._on_progress and self._size:
+                pct = min(99, max(1, int(self._read_bytes * 100 / self._size)))
+                self._on_progress(pct)
+        return chunk
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def seek(self, offset, whence=0):
+        return self._fh.seek(offset, whence)
+
+    def tell(self):
+        return self._fh.tell()
+
+    def close(self):
+        try:
+            self._fh.close()
+        finally:
+            super().close()
+
+
 async def capture_and_translate(
     device_index=None,
     source_type: str = "microphone",
@@ -289,71 +387,88 @@ async def capture_and_translate(
                 return (samples * 32767).astype("<i2").tobytes()
             return stream.read(CHUNK_SIZE, exception_on_overflow=False)
 
-        async with client.aio.live.connect(model=model, config=config) as session:
-            _call(on_status, "connected")
-
-            chunks_sent = 0
-
-            async def send_audio():
-                nonlocal chunks_sent
-                try:
-                    while not should_stop():
-                        data = await loop.run_in_executor(None, read_chunk)
-                        level = rms(data)
-                        chunks_sent += 1
-                        _call(on_level, level)
-                        if chunks_sent % 20 == 0:
-                            bar = "#" * int(level / 200)
-                            print(f"  [mic: {level:6.0f}] {bar}", flush=True)
-                        await session.send_realtime_input(
-                            audio=types.Blob(
-                                data=data,
-                                mime_type="audio/pcm;rate=16000",
-                            )
-                        )
-                except asyncio.CancelledError:
-                    pass
-
-            async def receive_translations():
-                async for response in session.receive():
-                    if should_stop():
-                        break
-
-                    content = getattr(response, "server_content", None) or response
-                    input_transcription = getattr(content, "input_transcription", None)
-                    output_transcription = getattr(content, "output_transcription", None)
-
-                    if input_transcription:
-                        text = getattr(input_transcription, "text", None)
-                        if text:
-                            _call(on_input, text)
-                    if output_transcription:
-                        text = getattr(output_transcription, "text", None)
-                        if text:
-                            _call(on_output, text)
-
-            send_task = asyncio.create_task(send_audio())
-            receive_task = asyncio.create_task(receive_translations())
-
+        while not should_stop():
             try:
-                while not should_stop() and not receive_task.done():
-                    await asyncio.sleep(0.1)
-            finally:
-                for task in (send_task, receive_task):
-                    task.cancel()
-                for task in (send_task, receive_task):
+                async with client.aio.live.connect(model=model, config=config) as session:
+                    _call(on_status, "connected")
+
+                    chunks_sent = 0
+
+                    async def send_audio():
+                        nonlocal chunks_sent
+                        try:
+                            while not should_stop():
+                                data = await loop.run_in_executor(None, read_chunk)
+                                level = rms(data)
+                                chunks_sent += 1
+                                _call(on_level, level)
+                                if chunks_sent % 20 == 0:
+                                    bar = "#" * int(level / 200)
+                                    print(f"  [mic: {level:6.0f}] {bar}", flush=True)
+                                await session.send_realtime_input(
+                                    audio=types.Blob(
+                                        data=data,
+                                        mime_type="audio/pcm;rate=16000",
+                                    )
+                                )
+                        except asyncio.CancelledError:
+                            pass
+                        except Exception as send_err:
+                            print(f"Audio send loop interrupted: {send_err}")
+
+                    async def receive_translations():
+                        try:
+                            async for response in session.receive():
+                                if should_stop():
+                                    break
+
+                                content = getattr(response, "server_content", None) or response
+                                input_transcription = getattr(content, "input_transcription", None)
+                                output_transcription = getattr(content, "output_transcription", None)
+
+                                if input_transcription:
+                                    text = getattr(input_transcription, "text", None)
+                                    if text:
+                                        _call(on_input, text)
+                                if output_transcription:
+                                    text = getattr(output_transcription, "text", None)
+                                    if text:
+                                        _call(on_output, text)
+                        except asyncio.CancelledError:
+                            pass
+                        except Exception as recv_err:
+                            print(f"Receive translations interrupted: {recv_err}")
+
+                    send_task = asyncio.create_task(send_audio())
+                    receive_task = asyncio.create_task(receive_translations())
+
                     try:
-                        await task
-                    except asyncio.CancelledError:
-                        pass
+                        while not should_stop() and not receive_task.done() and not send_task.done():
+                            await asyncio.sleep(0.1)
+                    finally:
+                        for task in (send_task, receive_task):
+                            task.cancel()
+                        for task in (send_task, receive_task):
+                            try:
+                                await task
+                            except asyncio.CancelledError:
+                                pass
+            except asyncio.CancelledError:
+                break
+            except Exception as live_exc:
+                if should_stop():
+                    break
+                print(f"Live session closed/disconnected: {live_exc}. Auto-reconnecting...")
+                _call(on_status, "reconnecting")
+                await asyncio.sleep(1.0)
 
     except KeyboardInterrupt:
-        print("\nПеревод остановлен")
+        print("\nTranslation stopped")
     except asyncio.CancelledError:
         _call(on_status, "stopped")
     except Exception as e:
         _call(on_status, "error")
-        print(f"Ошибка: {e}")
+        print(f"Error: {e}")
         raise
     finally:
         _call(on_status, "stopped")
@@ -370,6 +485,183 @@ async def capture_and_translate(
             audio.terminate()
         if system_recorder_cm:
             system_recorder_cm.__exit__(None, None, None)
+
+
+# если у модели кончился бесплатный лимит или она недоступна, файл расшифровывает следующая
+FILE_FALLBACK_MODELS = (
+    "gemini-3.5-flash", "gemini-3-flash-preview", "gemini-flash-latest", "gemini-2.5-flash-lite",
+    "gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3.1-flash-lite",
+)
+
+
+def _try_next_file_model(exc):
+    text = str(exc)
+    return any(mark in text for mark in (
+        "429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE", "504", "DEADLINE_EXCEEDED", "404", "NOT_FOUND",
+    ))
+
+
+async def transcribe_audio_file(
+    file_path: str,
+    api_key: str | None = None,
+    model: str = "gemini-2.5-flash",
+    target_language_code: str = "ru",
+    on_input: Callable[[str], None] | None = None,
+    on_output: Callable[[str], None] | None = None,
+    on_status: Callable[[str], None] | None = None,
+    on_progress: Callable[[int], None] | None = None,
+    on_duration: Callable[[float | None], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
+):
+    api_key = api_key or os.getenv("GOOGLE_API_KEY")
+    if not api_key:
+        raise RuntimeError("GOOGLE_API_KEY is not set. Please set your API key in Settings.")
+
+    if not os.path.exists(file_path):
+        raise RuntimeError(f"Audio file not found: {file_path}")
+
+    _call(on_duration, get_audio_duration_seconds(file_path))
+
+    client = genai.Client(api_key=api_key)
+    _call(on_status, "uploading_file")
+    _call(on_progress, 1)
+
+    should_stop = should_stop or (lambda: False)
+
+    uploaded_file = None
+    temp_audio_path = None
+    try:
+        loop = asyncio.get_event_loop()
+        
+        ext = os.path.splitext(file_path)[1]
+        fd, temp_audio_path = tempfile.mkstemp(suffix=ext, prefix="gem_audio_")
+        os.close(fd)
+        shutil.copyfile(file_path, temp_audio_path)
+
+        mime_type, _ = mimetypes.guess_type(temp_audio_path)
+        mime_type = mime_type or "audio/mpeg"
+
+        def _do_upload():
+            reader = _UploadProgressReader(
+                temp_audio_path, on_progress=lambda pct: _call(on_progress, pct)
+            )
+            try:
+                return client.files.upload(
+                    file=reader,
+                    config={
+                        "mime_type": mime_type,
+                        "display_name": os.path.basename(file_path),
+                    },
+                )
+            finally:
+                reader.close()
+
+        uploaded_file = await loop.run_in_executor(None, _do_upload)
+        _call(on_progress, 100)
+        if should_stop():
+            return
+
+        _call(on_status, "processing_file")
+        while getattr(uploaded_file, "state", None) and getattr(uploaded_file.state, "name", None) == "PROCESSING":
+            if should_stop():
+                break
+            await asyncio.sleep(2)
+            fname = uploaded_file.name
+            uploaded_file = await loop.run_in_executor(
+                None, lambda fname=fname: client.files.get(name=fname)
+            )
+
+        if getattr(uploaded_file, "state", None) and getattr(uploaded_file.state, "name", None) == "FAILED":
+            raise RuntimeError("Gemini server failed to process the audio file.")
+
+        if should_stop():
+            return
+
+        _call(on_status, "transcribing")
+
+        file_model = model
+        if "live" in file_model.lower():
+            file_model = "gemini-2.5-flash"
+
+        prompt = (
+            f"You are a professional audio transcriber and translator.\n"
+            f"Please listen to the attached audio file carefully.\n"
+            f"Break the content into logical sentences or spoken turns.\n"
+            f"For each spoken sentence/turn, produce output formatted exactly as follows:\n"
+            f"ORIGINAL: <transcription of spoken audio in its original spoken language>\n"
+            f"TRANSLATION: <translation into language code '{target_language_code}'>\n\n"
+            f"Output every segment strictly with ORIGINAL: followed by TRANSLATION:. Do not add preamble or conversational filler."
+        )
+
+        def _open_stream(model_name):
+            # ошибка лимита приходит с первым куском ответа, поэтому первый кусок берём здесь же
+            stream = iter(client.models.generate_content_stream(model=model_name, contents=[uploaded_file, prompt]))
+            return next(stream, None), stream
+
+        models_to_try = [file_model] + [m for m in FILE_FALLBACK_MODELS if m != file_model]
+        last_error = None
+        for model_name in models_to_try:
+            try:
+                first_chunk, rest = await loop.run_in_executor(None, lambda m=model_name: _open_stream(m))
+                break
+            except Exception as exc:
+                last_error = exc
+                if _try_next_file_model(exc):
+                    continue
+                raise
+        else:
+            raise last_error
+        response = itertools.chain([first_chunk], rest) if first_chunk is not None else rest
+
+        buffer = ""
+        for chunk in response:
+            if should_stop():
+                break
+            if chunk.text:
+                buffer += chunk.text
+                while "\n" in buffer:
+                    line, buffer = buffer.split("\n", 1)
+                    line_str = line.strip()
+                    if line_str.startswith("ORIGINAL:"):
+                        text = line_str[len("ORIGINAL:"):].strip()
+                        if text:
+                            _call(on_input, text)
+                    elif line_str.startswith("TRANSLATION:"):
+                        text = line_str[len("TRANSLATION:"):].strip()
+                        if text:
+                            _call(on_output, text)
+                    elif line_str and not line_str.startswith("```"):
+                        _call(on_input, line_str)
+
+        if buffer.strip() and not should_stop():
+            line_str = buffer.strip()
+            if line_str.startswith("ORIGINAL:"):
+                text = line_str[len("ORIGINAL:"):].strip()
+                if text:
+                    _call(on_input, text)
+            elif line_str.startswith("TRANSLATION:"):
+                text = line_str[len("TRANSLATION:"):].strip()
+                if text:
+                    _call(on_output, text)
+            elif line_str and not line_str.startswith("```"):
+                _call(on_input, line_str)
+
+        _call(on_status, "transcription_complete")
+
+    except asyncio.CancelledError:
+        _call(on_status, "stopped")
+    except Exception as e:
+        _call(on_status, "error")
+        raise
+    finally:
+        if uploaded_file:
+            try:
+                loop = asyncio.get_event_loop()
+                await loop.run_in_executor(
+                    None, lambda: client.files.delete(name=uploaded_file.name)
+                )
+            except Exception as del_err:
+                print(f"Failed deleting temporary file: {del_err}")
 
 
 async def capture_and_print(device_index):
@@ -391,3 +683,4 @@ async def capture_and_print(device_index):
 if __name__ == "__main__":
     idx = choose_device()
     asyncio.run(capture_and_print(idx))
+

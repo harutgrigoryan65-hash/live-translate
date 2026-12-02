@@ -1,5 +1,7 @@
 @echo off
 cd /d "%~dp0"
+set PYTHONIOENCODING=utf-8
+
 
 if not exist venv (
   py -3 -m venv venv

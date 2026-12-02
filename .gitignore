@@ -9,3 +9,5 @@ window_audio_capture
 window_audio_capture.exe
 dist/
 build/
+transcripts/
+knowledge/
